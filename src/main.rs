@@ -18,6 +18,7 @@ use ratatui::{
 };
 use std::io::{self, Write};
 use std::process::Command;
+use std::time::Duration;
 
 mod storage;
 use storage::Storage;
@@ -48,9 +49,52 @@ enum AppState {
     Help,
 }
 
+/// Alternate Screen betreten wie nano/man/textual: der Hauptscreen mit
+/// seiner History bleibt unberuehrt eingefroren, gearbeitet wird auf
+/// einem frischen leeren Screen.
+fn enter_clean_screen() {
+    let mut stdout = io::stdout();
+    let _ = execute!(
+        stdout,
+        EnterAlternateScreen,
+        ClearScreen(ClearType::All),
+        MoveTo(0, 0)
+    );
+    let _ = stdout.flush();
+}
+
+/// Alternate Screen verlassen: der Hauptscreen wird exakt wie vorher
+/// wiederhergestellt - History intakt, keine Spur von bcmd.
+fn leave_screen() {
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, LeaveAlternateScreen);
+    let _ = stdout.flush();
+}
+
+/// Alle wartenden Eingabezeichen aus dem Terminal-Puffer verwerfen.
+/// Sonst liest das Kindprozess (z.B. cabuu) Reste aus der TUI-Session
+/// als erste Eingabe und reagiert falsch.
+fn drain_input() {
+    if enable_raw_mode().is_err() {
+        return;
+    }
+    while event::poll(Duration::from_millis(0)).unwrap_or(false) {
+        let _ = event::read();
+    }
+    let _ = disable_raw_mode();
+}
+
 fn execute_command(cmd_str: &str) {
     let shell = if cfg!(target_os = "windows") { "cmd" } else { "sh" };
     let flag = if cfg!(target_os = "windows") { "/C" } else { "-c" };
+
+    // Befehl laeuft auf leeren Alternate Screen, Hauptscreen bleibt
+    // mit voller History unveraendert eingefroren.
+    enter_clean_screen();
+
+    // Eingabepuffer leeren, damit das Kindprozess mit sauberem
+    // stdin startet und keine Restzeichen als Eingabe sieht.
+    drain_input();
 
     println!("\n--- Executing: {} ---", cmd_str);
     let mut child = Command::new(shell)
@@ -64,10 +108,9 @@ fn execute_command(cmd_str: &str) {
     let mut buffer = String::new();
     let _ = io::stdin().read_line(&mut buffer);
 
-    // Screenbuffer leeren, damit nichts vom ausgefuehrten Befehl zurueckbleibt.
-    let mut stdout = io::stdout();
-    let _ = execute!(stdout, ClearScreen(ClearType::All), MoveTo(0, 0));
-    let _ = stdout.flush();
+    // Zurueck auf den Hauptscreen: alles wie vorher, kein Rest vom
+    // ausgefuehrten Befehl im Scrollback oder auf dem Screen.
+    leave_screen();
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -229,6 +272,11 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
     terminal.show_cursor()?;
 
     if return_action == "create" {
+        // Prompts auf leeren Alternate Screen, Hauptscreen bleibt
+        // mit History unberuehrt eingefroren.
+        enter_clean_screen();
+        drain_input();
+
         print!("\nEnter Shortcut Key (e.g. gs): ");
         io::stdout().flush()?;
         let mut shortcut = String::new();
@@ -246,11 +294,19 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
             storage.shortcuts.insert(sc_trimmed, cmd_trimmed);
             storage.save()?;
         }
+
+        // Zurueck auf den Hauptscreen: keine Spur von den Prompts.
+        leave_screen();
         return Ok(String::from("reload"));
     }
 
     if return_action == "edit" {
         if let Some(old_cmd) = storage.shortcuts.get(&selected_key).cloned() {
+            // Prompts auf leeren Alternate Screen, Hauptscreen bleibt
+            // mit History unberuehrt eingefroren.
+            enter_clean_screen();
+            drain_input();
+
             print!("\nEditing '{}'\n", selected_key);
             print!("New key (Enter = keep '{}'): ", selected_key);
             io::stdout().flush()?;
@@ -273,6 +329,9 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
             }
             storage.shortcuts.insert(final_key, final_cmd);
             storage.save()?;
+
+            // Zurueck auf den Hauptscreen: keine Spur von den Prompts.
+            leave_screen();
         }
         return Ok(String::from("reload"));
     }
