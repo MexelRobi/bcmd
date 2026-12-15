@@ -1,8 +1,12 @@
 use clap::{Parser, Subcommand};
 use crossterm::{
+    cursor::MoveTo,
     event::{self, Event, KeyCode},
     execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    terminal::{
+        disable_raw_mode, enable_raw_mode, Clear as ClearScreen, ClearType, EnterAlternateScreen,
+        LeaveAlternateScreen,
+    },
 };
 use ratatui::{
     backend::CrosstermBackend,
@@ -47,7 +51,7 @@ enum AppState {
 fn execute_command(cmd_str: &str) {
     let shell = if cfg!(target_os = "windows") { "cmd" } else { "sh" };
     let flag = if cfg!(target_os = "windows") { "/C" } else { "-c" };
-    
+
     println!("\n--- Executing: {} ---", cmd_str);
     let mut child = Command::new(shell)
         .arg(flag)
@@ -55,10 +59,15 @@ fn execute_command(cmd_str: &str) {
         .spawn()
         .expect("Failed to execute process");
     let _ = child.wait();
-    
+
     println!("\nPress Enter to return to menu...");
     let mut buffer = String::new();
     let _ = io::stdin().read_line(&mut buffer);
+
+    // Screenbuffer leeren, damit nichts vom ausgefuehrten Befehl zurueckbleibt.
+    let mut stdout = io::stdout();
+    let _ = execute!(stdout, ClearScreen(ClearType::All), MoveTo(0, 0));
+    let _ = stdout.flush();
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -111,11 +120,13 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
+    // Alternate-Screen-Buffer frisch starten, keine alten Reste.
+    terminal.clear()?;
     let mut list_state = ListState::default();
     list_state.select(Some(0));
 
     let mut app_state = AppState::MainList;
-    let mut key_to_delete = String::new();
+    let mut selected_key = String::new();
     let return_action;
 
     loop {
@@ -138,7 +149,7 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
             f.render_stateful_widget(list_widget, chunks[0], &mut list_state);
 
             let help_text = match app_state {
-                AppState::MainList => " [Up/Down] Navigate | [Enter] Run | [c] Create | [d] Delete | [h] Help | [q] Quit",
+                AppState::MainList => " [Up/Down] Navigate | [Enter] Run | [c] Create | [e] Edit | [d] Delete | [h] Help | [q] Quit",
                 AppState::DeleteConfirm => " Are you sure? [y] Yes | [n] No / Cancel",
                 AppState::Help => " [Esc/q] Close Help",
             };
@@ -148,18 +159,19 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
                 let h_chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(20), Constraint::Percentage(60), Constraint::Percentage(20)]).split(v_chunks[1]);
                 let area = h_chunks[1];
                 f.render_widget(Clear, area);
-                let msg = format!("\n  Delete shortcut '{}'? [y/n]", key_to_delete);
+                let msg = format!("\n  Delete shortcut '{}'? [y/n]", selected_key);
                 f.render_widget(Paragraph::new(msg).block(Block::default().title(" Confirmation ".red().bold()).borders(Borders::ALL).border_style(Style::default().fg(Color::Red))), area);
             }
 
             if app_state == AppState::Help {
-                let v_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Percentage(25), Constraint::Length(10), Constraint::Percentage(25)]).split(size);
+                let v_chunks = Layout::default().direction(Direction::Vertical).constraints([Constraint::Percentage(25), Constraint::Length(11), Constraint::Percentage(25)]).split(size);
                 let h_chunks = Layout::default().direction(Direction::Horizontal).constraints([Constraint::Percentage(20), Constraint::Percentage(60), Constraint::Percentage(20)]).split(v_chunks[1]);
                 let area = h_chunks[1];
                 f.render_widget(Clear, area);
                 let help_content = vec![
                     Line::from(vec!["bcmd - Bookmark CLI Commands".magenta().bold()]),
                     Line::from("  c     -> Open creation input"),
+                    Line::from("  e     -> Edit selected shortcut"),
                     Line::from("  d     -> Delete selected shortcut"),
                     Line::from("  Enter -> Run selected shortcut instantly"),
                 ];
@@ -173,9 +185,18 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
                     KeyCode::Char('q') => { return_action = String::from("quit"); break; }
                     KeyCode::Char('h') => app_state = AppState::Help,
                     KeyCode::Char('c') => { return_action = String::from("create"); break; }
+                    KeyCode::Char('e') => {
+                        if let Some(index) = list_state.selected() {
+                            if let Some(k) = storage.shortcuts.keys().nth(index).cloned() {
+                                selected_key = k;
+                                return_action = String::from("edit");
+                                break;
+                            }
+                        }
+                    }
                     KeyCode::Up => { let i = match list_state.selected() { Some(i) => if i == 0 { storage.shortcuts.len().saturating_sub(1) } else { i - 1 }, None => 0 }; list_state.select(Some(i)); }
                     KeyCode::Down => { let i = match list_state.selected() { Some(i) => if i >= storage.shortcuts.len().saturating_sub(1) { 0 } else { i + 1 }, None => 0 }; list_state.select(Some(i)); }
-                    KeyCode::Char('d') => { if let Some(index) = list_state.selected() { if let Some(k) = storage.shortcuts.keys().nth(index).cloned() { key_to_delete = k; app_state = AppState::DeleteConfirm; } } }
+                    KeyCode::Char('d') => { if let Some(index) = list_state.selected() { if let Some(k) = storage.shortcuts.keys().nth(index).cloned() { selected_key = k; app_state = AppState::DeleteConfirm; } } }
                     KeyCode::Enter => {
                         if let Some(index) = list_state.selected() {
                             if let Some(cmd) = storage.shortcuts.values().nth(index).cloned() {
@@ -191,7 +212,7 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
                     _ => {}
                 },
                 AppState::DeleteConfirm => match key.code {
-                    KeyCode::Char('y') | KeyCode::Char('Y') => { storage.shortcuts.remove(&key_to_delete); storage.save()?; app_state = AppState::MainList; }
+                    KeyCode::Char('y') | KeyCode::Char('Y') => { storage.shortcuts.remove(&selected_key); storage.save()?; app_state = AppState::MainList; }
                     KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => app_state = AppState::MainList,
                     _ => {}
                 },
@@ -212,7 +233,7 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
         io::stdout().flush()?;
         let mut shortcut = String::new();
         io::stdin().read_line(&mut shortcut)?;
-        
+
         print!("Enter Full Command (e.g. git status): ");
         io::stdout().flush()?;
         let mut command = String::new();
@@ -223,6 +244,34 @@ fn run_tui(storage: &mut Storage) -> Result<String, Box<dyn std::error::Error>> 
 
         if !sc_trimmed.is_empty() && !cmd_trimmed.is_empty() {
             storage.shortcuts.insert(sc_trimmed, cmd_trimmed);
+            storage.save()?;
+        }
+        return Ok(String::from("reload"));
+    }
+
+    if return_action == "edit" {
+        if let Some(old_cmd) = storage.shortcuts.get(&selected_key).cloned() {
+            print!("\nEditing '{}'\n", selected_key);
+            print!("New key (Enter = keep '{}'): ", selected_key);
+            io::stdout().flush()?;
+            let mut new_key = String::new();
+            io::stdin().read_line(&mut new_key)?;
+
+            print!("New command (Enter = keep): ");
+            io::stdout().flush()?;
+            let mut new_cmd = String::new();
+            io::stdin().read_line(&mut new_cmd)?;
+
+            let new_key_trimmed = new_key.trim().to_string();
+            let new_cmd_trimmed = new_cmd.trim().to_string();
+
+            let final_key = if new_key_trimmed.is_empty() { selected_key.clone() } else { new_key_trimmed };
+            let final_cmd = if new_cmd_trimmed.is_empty() { old_cmd } else { new_cmd_trimmed };
+
+            if final_key != selected_key {
+                storage.shortcuts.remove(&selected_key);
+            }
+            storage.shortcuts.insert(final_key, final_cmd);
             storage.save()?;
         }
         return Ok(String::from("reload"));
